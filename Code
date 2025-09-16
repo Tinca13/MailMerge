@@ -1,0 +1,283 @@
+Option Explicit
+' ========= TINA MA VAS RADA =========
+
+' ========= NASTAVITVE =========
+Const SUBJECT_TEXT  As String = "Potrdilo o strokovnem sodelovanju"
+Const TEST_MODE     As Boolean = False          ' True = brez pošiljanja e-pošte
+Const START_INDEX   As Long = 1
+Const END_INDEX     As Long = -1               ' -1 = do zadnjega
+
+Const BODY_HTML As String = _
+    "<p>Pozdravljeni {ImePriimek},</p>" & _
+    "<p>v priponki vam pošiljamo potrdilo o sodelovanju.</p>" & _
+    "<p>Lep pozdrav,<br>Šolski center Nova Gorica</p>"
+
+' Imena stolpcev v Excelu – točno tako kot v glavi Excela
+Const COL_IMEPRIIMEK  As String = "Ime_in_priimek"
+Const COL_EMAIL       As String = "email"
+Const COL_ST_POTRDILA As String = "Št_potrdila"
+
+' Word konstante (številčne)
+Const WD_MAINANDDATASOURCE As Long = 2
+Const WD_SEND_TO_NEWDOC     As Long = 0
+Const WD_ALERTS_NONE        As Long = 0
+Const WD_ALERTS_ALL         As Long = -1
+Const WD_DONOTSAVECHANGES   As Long = 0
+Const WD_FORMAT_PDF         As Long = 17
+Const WD_HF_PRIMARY         As Long = 1   ' wdHeaderFooterPrimary
+Const WD_HF_FIRST           As Long = 2   ' wdHeaderFooterFirstPage
+Const WD_HF_EVEN            As Long = 3   ' wdHeaderFooterEvenPages
+
+Private Function DefaultOutputFolder() As String
+    DefaultOutputFolder = "D:\Potrdila\"
+End Function
+
+' ========= GLAVNI MAKRO =========
+Sub SCNG_MergeToPdfAndEmail()
+    Dim src As Document, mm As MailMerge, ds As MailMergeDataSource
+    Dim i As Long, startI As Long, endI As Long, total As Long
+    Dim outFolder As String
+    Dim made As Long, failed As Long
+    Dim names() As String, emails() As String, stpotr() As String
+
+    If ActiveDocument Is Nothing Then
+        MsgBox "Odpri Word predlogo, povezano na Excel (Mailings › Select Recipients).", vbExclamation
+        Exit Sub
+    End If
+
+    Set src = ActiveDocument
+    Set mm = src.MailMerge
+    If mm.State <> WD_MAINANDDATASOURCE Then
+        MsgBox "Dokument NI povezan z virom (Mailings › Select Recipients).", vbCritical
+        Exit Sub
+    End If
+
+    Set ds = mm.DataSource
+    ds.FirstRecord = 1: ds.LastRecord = -16
+    total = ds.RecordCount
+    If total < 1 Then
+        MsgBox "Ni zapisov v Excel viru podatkov.", vbExclamation
+        Exit Sub
+    End If
+
+    startI = IIf(START_INDEX < 1, 1, START_INDEX)
+    endI = IIf(END_INDEX = -1 Or END_INDEX > total, total, END_INDEX)
+    If startI > endI Then
+        MsgBox "START_INDEX > END_INDEX.", vbExclamation
+        Exit Sub
+    End If
+
+    outFolder = DefaultOutputFolder(): EnsureFolder outFolder
+
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = WD_ALERTS_NONE
+    On Error GoTo cleanup_err
+
+    ' ---- 1) Vnaprej zgradi imena datotek in e-naslove (v vrstnem redu merge) ----
+    ReDim names(startI To endI)
+    ReDim emails(startI To endI)
+    ReDim stpotr(startI To endI)
+
+    For i = startI To endI
+        ds.ActiveRecord = i
+        Dim ime As String, em As String, stp As String, base As String
+        ime = SafeTrim(GetField(ds, COL_IMEPRIIMEK))
+        em = SafeTrim(GetField(ds, COL_EMAIL))
+        stp = SafeTrim(GetField(ds, COL_ST_POTRDILA))
+
+        If Len(ime) = 0 Then
+            names(i) = ""   ' označi kot neveljavno
+        Else
+            If Len(stp) > 0 Then
+                base = "Potrdilo_" & Sanitize(stp & "_" & ime)
+            Else
+                base = "Potrdilo_" & Sanitize(ime)
+            End If
+            names(i) = Left$(base, 120)
+        End If
+        emails(i) = em
+        stpotr(i) = stp
+    Next i
+
+    ' ---- 2) En sam MERGE (sekcije = posamezni zapisi) ----
+    ds.FirstRecord = startI
+    ds.LastRecord = endI
+    mm.Destination = WD_SEND_TO_NEWDOC
+    mm.SuppressBlankLines = True
+    mm.Execute Pause:=False
+
+    Dim merged As Document
+    Set merged = ActiveDocument   ' "Form Letters…"
+
+    Dim secCount As Long: secCount = merged.Sections.Count
+    For i = 1 To secCount
+        Dim idx As Long: idx = startI + (i - 1)
+        If idx > endI Then Exit For
+        If names(idx) = "" Then GoTo NextI
+
+        Dim srcSec As Section
+        Set srcSec = merged.Sections(i)
+
+        ' --- Range sekcije (odreži končni section break, če ni zadnja) ---
+        Dim rng As Range: Set rng = srcSec.Range
+        If i < secCount Then rng.MoveEnd wdCharacter, -1
+
+        ' --- Ustvari začasni dokument z istimi PageSetup nastavitvami ---
+        Dim tmp As Document
+        Set tmp = Documents.Add
+
+        CopyPageSetup srcSec, tmp.Sections(1)     ' robovi/orientacija …
+        CopyHeaderFooter srcSec, tmp.Sections(1)   ' glave in noge (ista sekcija!)
+
+        ' --- Prilepi VSEBINO sekcije ---
+        rng.Copy
+        tmp.Range.PasteAndFormat wdFormatOriginalFormatting
+
+        ' --- Shrani kot PDF (ExportAsFixedFormat – polna zvestoba) ---
+        Dim pdfPath As String: pdfPath = outFolder & names(idx) & ".pdf"
+        If SaveAsPdf_Export(tmp, pdfPath) Then
+            made = made + 1
+
+            ' Pošlji pošto (če ni test)
+            If Not TEST_MODE And Len(emails(idx)) > 0 Then
+                Dim olApp As Object, olMail As Object, bodyHtml As String
+                Set olApp = CreateObject("Outlook.Application")
+                Set olMail = olApp.CreateItem(0)
+                bodyHtml = Replace(BODY_HTML, "{ImePriimek}", Replace(names(idx), "Potrdilo_", ""))
+                With olMail
+                    .To = emails(idx)
+                    .Subject = SUBJECT_TEXT
+                    .HTMLBody = bodyHtml
+                    .Attachments.Add pdfPath
+                    .Send
+                End With
+            End If
+        Else
+            failed = failed + 1
+        End If
+
+        tmp.Close SaveChanges:=WD_DONOTSAVECHANGES
+NextI:
+    Next i
+
+    merged.Close SaveChanges:=WD_DONOTSAVECHANGES
+    src.Activate
+
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = WD_ALERTS_ALL
+
+    MsgBox IIf(TEST_MODE, "TEST končan", "Končano") & ":" & vbCrLf & _
+           "Ustvarjenih PDF: " & made & vbCrLf & _
+           "Neuspehov: " & failed & vbCrLf & _
+           "Mapa: " & outFolder, vbInformation
+    Exit Sub
+
+cleanup_err:
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = WD_ALERTS_ALL
+    MsgBox "Napaka: " & Err.Number & " - " & Err.Description, vbCritical
+End Sub
+
+' ========= POMOŽNE =========
+Private Function GetField(ds As MailMergeDataSource, fieldName As String) As String
+    On Error GoTo Fallback
+    GetField = ds.DataFields(fieldName).Value
+    Exit Function
+Fallback:
+    GetField = ""
+End Function
+
+Private Sub EnsureFolder(ByVal p As String)
+    Dim fso As Object: Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(p) Then fso.CreateFolder p
+End Sub
+
+' Najbolj zvest izvoz v PDF (ohrani postavitev/glave/noge)
+Private Function SaveAsPdf_Export(ByVal doc As Document, ByVal pdfPath As String) As Boolean
+    On Error GoTo Fail
+
+    doc.ExportAsFixedFormat _
+        OutputFileName:=pdfPath, _
+        ExportFormat:=wdExportFormatPDF, _
+        OpenAfterExport:=False, _
+        OptimizeFor:=wdExportOptimizeForPrint, _
+        Range:=wdExportAllDocument, _
+        Item:=wdExportDocumentContent, _
+        IncludeDocProps:=True, _
+        KeepIRM:=True, _
+        CreateBookmarks:=wdExportCreateNoBookmarks, _
+        DocStructureTags:=True, _
+        BitmapMissingFonts:=True, _
+        UseISO19005_1:=False
+
+    SaveAsPdf_Export = (Dir$(pdfPath) <> "")
+    Exit Function
+Fail:
+    SaveAsPdf_Export = False
+End Function
+
+
+' --- kopiranje glave/noge in nastavitev strani iz ISTE sekcije ---
+Private Sub CopyHeaderFooter(ByVal srcSec As Section, ByVal dstSec As Section)
+    On Error Resume Next
+    dstSec.Headers(WD_HF_PRIMARY).LinkToPrevious = False
+    dstSec.Headers(WD_HF_FIRST).LinkToPrevious = False
+    dstSec.Headers(WD_HF_EVEN).LinkToPrevious = False
+    dstSec.Footers(WD_HF_PRIMARY).LinkToPrevious = False
+    dstSec.Footers(WD_HF_FIRST).LinkToPrevious = False
+    dstSec.Footers(WD_HF_EVEN).LinkToPrevious = False
+
+    If Not IsEmptyRange(srcSec.Headers(WD_HF_PRIMARY).Range) Then _
+        dstSec.Headers(WD_HF_PRIMARY).Range.FormattedText = srcSec.Headers(WD_HF_PRIMARY).Range.FormattedText
+    If Not IsEmptyRange(srcSec.Headers(WD_HF_FIRST).Range) Then _
+        dstSec.Headers(WD_HF_FIRST).Range.FormattedText = srcSec.Headers(WD_HF_FIRST).Range.FormattedText
+    If Not IsEmptyRange(srcSec.Headers(WD_HF_EVEN).Range) Then _
+        dstSec.Headers(WD_HF_EVEN).Range.FormattedText = srcSec.Headers(WD_HF_EVEN).Range.FormattedText
+
+    If Not IsEmptyRange(srcSec.Footers(WD_HF_PRIMARY).Range) Then _
+        dstSec.Footers(WD_HF_PRIMARY).Range.FormattedText = srcSec.Footers(WD_HF_PRIMARY).Range.FormattedText
+    If Not IsEmptyRange(srcSec.Footers(WD_HF_FIRST).Range) Then _
+        dstSec.Footers(WD_HF_FIRST).Range.FormattedText = srcSec.Footers(WD_HF_FIRST).Range.FormattedText
+    If Not IsEmptyRange(srcSec.Footers(WD_HF_EVEN).Range) Then _
+        dstSec.Footers(WD_HF_EVEN).Range.FormattedText = srcSec.Footers(WD_HF_EVEN).Range.FormattedText
+End Sub
+
+Private Sub CopyPageSetup(ByVal srcSec As Section, ByVal dstSec As Section)
+    With dstSec.PageSetup
+        .Orientation = srcSec.PageSetup.Orientation
+        .TopMargin = srcSec.PageSetup.TopMargin
+        .BottomMargin = srcSec.PageSetup.BottomMargin
+        .LeftMargin = srcSec.PageSetup.LeftMargin
+        .RightMargin = srcSec.PageSetup.RightMargin
+        .HeaderDistance = srcSec.PageSetup.HeaderDistance
+        .FooterDistance = srcSec.PageSetup.FooterDistance
+        .DifferentFirstPageHeaderFooter = srcSec.PageSetup.DifferentFirstPageHeaderFooter
+        .OddAndEvenPagesHeaderFooter = srcSec.PageSetup.OddAndEvenPagesHeaderFooter
+        .PageWidth = srcSec.PageSetup.PageWidth
+        .PageHeight = srcSec.PageSetup.PageHeight
+    End With
+End Sub
+
+Private Function IsEmptyRange(r As Range) As Boolean
+    IsEmptyRange = (Len(Trim$(r.Text)) = 0)
+End Function
+
+Private Function Sanitize(ByVal s As String) As String
+    Dim bad As Variant, i As Long
+    s = Trim$(s)
+    bad = Array("\", "/", ":", "*", "?", """", "<", ">", "|", vbCr, vbLf, vbTab)
+    For i = LBound(bad) To UBound(bad)
+        s = Replace$(s, bad(i), "_")
+    Next i
+    s = Replace$(s, "č", "c"): s = Replace$(s, "Č", "C")
+    s = Replace$(s, "š", "s"): s = Replace$(s, "Š", "S")
+    s = Replace$(s, "ž", "z"): s = Replace$(s, "Ž", "Z")
+    s = Replace$(s, " ", "_")
+    Do While InStr(s, "__") > 0: s = Replace$(s, "__", "_"): Loop
+    Sanitize = s
+End Function
+
+Private Function SafeTrim(ByVal v As Variant) As String
+    On Error Resume Next
+    SafeTrim = Trim$(CStr(v))
+End Function
